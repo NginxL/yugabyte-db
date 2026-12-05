@@ -323,6 +323,11 @@ static int	relsync_callback_count = 0;
 
 bool		yb_refresh_cache_in_progress = false;
 
+/* YB declarations */
+static bool YbIsCatalogCacheAtSafePoint(void);
+static bool YbCanInvalidateSystemCachesInPlace(bool yb_at_txn_start);
+static void YbInvalidateSystemCachesAtTransactionStart(void);
+
 /* ----------------------------------------------------------------
  *				Invalidation subgroup support functions
  * ----------------------------------------------------------------
@@ -1065,6 +1070,22 @@ InvalidateSystemCaches(void)
 }
 
 /*
+ * YbIsCatalogCacheAtSafePoint
+ *
+ * Whether the catalog caches may be invalidated or refreshed now.  Not while
+ * catalog prefetching or a refresh runs: invalidating would empty a
+ * half-loaded cache.  Not for a catalog read at a past point in time: the
+ * caches must keep showing the catalog as of that time.
+ */
+static bool
+YbIsCatalogCacheAtSafePoint(void)
+{
+	return (!YBCIsSysTablePrefetchingStarted() &&
+			!yb_refresh_cache_in_progress &&
+			!YbIsCatalogPinnedToReadTime());
+}
+
+/*
  *		CallSystemCacheCallbacks
  *
  *		Calls all syscache and relcache invalidation callbacks.
@@ -1106,9 +1127,8 @@ YbMaybeRefreshCache(void)
 	 * set yb_read_time later (SET LOCAL with yb_disable_catalog_version_check,
 	 * or the walsender) does, and its catalog stays pinned too.
 	 */
-	if (YBCIsSysTablePrefetchingStarted() || yb_refresh_cache_in_progress ||
-		local_catalog_version >= shared_catalog_version ||
-		YbIsCatalogPinnedToReadTime())
+	if (!YbIsCatalogCacheAtSafePoint() ||
+		local_catalog_version >= shared_catalog_version)
 	{
 		elog(DEBUG2,
 			 "YbMaybeRefreshCache: prefetch_started=%d, shared = %" PRIu64 " local=%" PRIu64 " in_progress=%d pinned_to_read_time=%d",
@@ -1178,6 +1198,74 @@ YbMaybeRefreshCache(void)
 	PG_END_TRY();
 }
 
+/*
+ * YbCanInvalidateSystemCachesInPlace
+ *
+ * #28008: whether a shared inval queue reset read now may invalidate the
+ * caches in place (YbInvalidateSystemCachesAtTransactionStart) instead of
+ * setting the catalog version to 0 (InvalidateSystemCaches).
+ *
+ * InvalidateSystemCaches leaves the refresh to the next client message.
+ * Inside a CALL or DO block no client message comes between the internal
+ * transactions, so every DocDB request sends version 0, which the tserver
+ * rejects while object locking is off.  A procedure's own COMMIT causes such a
+ * reset when it sends more messages than the queue holds, and the next
+ * transaction reads it at its start.
+ *
+ * Only at transaction start: the transaction has read nothing yet, and in the
+ * middle of one its catalog cache must stay constant.  Not with object
+ * locking: the tserver skips the version check, and the reader refreshes
+ * before it reads the queue (YbAcceptInvalidationMessages).  Not in initdb.
+ * Not in the walsender (#31335), and not away from a catalog cache safe point
+ * (YbIsCatalogCacheAtSafePoint).
+ */
+static bool
+YbCanInvalidateSystemCachesInPlace(bool yb_at_txn_start)
+{
+	return (yb_at_txn_start &&
+			!YBCIsInitDbModeEnvVarSet() &&
+			!YbUsingObjectLocksLocally() &&
+			!am_walsender &&
+			OidIsValid(MyDatabaseId) &&
+			YbIsCatalogCacheAtSafePoint());
+}
+
+/*
+ * YbInvalidateSystemCachesAtTransactionStart
+ *
+ * #28008: the reset callback when YbCanInvalidateSystemCachesInPlace holds.
+ * Invalidate the caches in place, as PG does on a reset, and keep the version:
+ * a reset means this backend lost messages, not that the catalog version
+ * moved.
+ *
+ * Applying a relcache message also drops that table's DocDB descriptor
+ * (LocalExecuteInvalidationMessage), and the refresh that follows
+ * InvalidateSystemCaches drops them all (YBCPgInvalidateCache).  The lost
+ * messages include the last command's, which commit only sends, so drop every
+ * cached descriptor here too: the next open reloads it with the current schema
+ * version.
+ */
+static void
+YbInvalidateSystemCachesAtTransactionStart(void)
+{
+	elog(LOG,
+		 "YbInvalidateSystemCachesAtTransactionStart: full invalidation at "
+		 "version %" PRIu64
+		 ", subsequent execution may be slow until caches are re-warmed",
+		 YbGetCatalogCacheVersion());
+	yb_refresh_cache_in_progress = true;
+	PG_TRY();
+	{
+		InvalidateSystemCachesExtended(false, false);
+		HandleYBStatus(YBCPgInvalidateAllTableCacheEntries());
+	}
+	PG_FINALLY();
+	{
+		yb_refresh_cache_in_progress = false;
+	}
+	PG_END_TRY();
+}
+
 /* ----------------------------------------------------------------
  *					  public functions
  * ----------------------------------------------------------------
@@ -1194,6 +1282,12 @@ YbMaybeRefreshCache(void)
 void
 AcceptInvalidationMessages(void)
 {
+	YbAcceptInvalidationMessages(false /* yb_at_txn_start */ );
+}
+
+void
+YbAcceptInvalidationMessages(bool yb_at_txn_start)
+{
 #ifdef USE_ASSERT_CHECKING
 	/* message handlers shall access catalogs only during transactions */
 	if (IsTransactionState())
@@ -1208,7 +1302,9 @@ AcceptInvalidationMessages(void)
 	}
 
 	ReceiveSharedInvalidMessages(LocalExecuteInvalidationMessage,
-								 InvalidateSystemCaches);
+								 (YbCanInvalidateSystemCachesInPlace(yb_at_txn_start) ?
+								  YbInvalidateSystemCachesAtTransactionStart :
+								  InvalidateSystemCaches));
 
 	/*----------
 	 * Test code to force cache flushes anytime a flush could happen.

@@ -89,6 +89,10 @@ YbcStatus YBCPgInvalidateCache(uint64_t min_ysql_catalog_version);
 // Update the table cache's min_ysql_catalog_version.
 YbcStatus YBCPgUpdateTableCacheMinVersion(uint64_t min_ysql_catalog_version);
 
+// Make the next open of every cached table reload it from the master, as a relcache
+// invalidation message does for one table, without changing min_ysql_catalog_version.
+YbcStatus YBCPgInvalidateAllTableCacheEntries();
+
 // Check if initdb has been already run.
 YbcStatus YBCPgIsInitDbDone(bool* initdb_done);
 
