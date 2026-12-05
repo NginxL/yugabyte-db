@@ -1,1 +1,0 @@
-{{- partial "markdown-section.md" . -}}

@@ -1,6 +1,0 @@
-{
-  "name": "YugabyteDB Build",
-  "build": {
-    "dockerfile": "Dockerfile"
-  }
-}

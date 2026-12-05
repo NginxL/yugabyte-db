@@ -1,3 +1,0 @@
-s/bson_aggregation_date_operators_tests //g
-s/bson_aggregation_stage_inversematch_tests //g
-s/cursors_basic_support //g

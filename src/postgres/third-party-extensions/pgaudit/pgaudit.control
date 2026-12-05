@@ -1,5 +1,0 @@
-# pgaudit extension
-comment = 'provides auditing functionality'
-default_version = '19.0'
-module_pathname = '$libdir/pgaudit'
-relocatable = true

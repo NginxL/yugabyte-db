@@ -1,6 +1,0 @@
-comment = 'hooks:  Created by pgrx'
-default_version = '@CARGO_VERSION@'
-module_pathname = 'hooks'
-relocatable = false
-superuser = true
-trusted = false

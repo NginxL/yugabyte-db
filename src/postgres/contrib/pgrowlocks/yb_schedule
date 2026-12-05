@@ -1,3 +1,0 @@
-# contrib/pgrowlocks/yb_schedule
-
-test: yb.orig.pgrowlocks

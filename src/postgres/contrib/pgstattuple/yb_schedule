@@ -1,3 +1,0 @@
-# contrib/pgstattuple/yb_schedule
-
-test: yb.orig.pgstattuple
